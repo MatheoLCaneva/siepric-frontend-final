@@ -1,0 +1,108 @@
+name: Desplegar frontend en dev
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "index.html"
+      - "package.json"
+      - "package-lock.json"
+      - "vite.config.js"
+      - "tests/**"
+      - ".github/workflows/pruebas.yml"
+      - ".github/workflows/desplegar-dev.yml"
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: siepric-frontend-dev
+  cancel-in-progress: false
+
+jobs:
+  pruebas:
+    name: Pruebas y cobertura
+    uses: ./.github/workflows/pruebas.yml
+
+  desplegar:
+    needs: pruebas
+    name: Publicar aplicación web
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Preparar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      - name: Auditar dependencias
+        run: npm audit --audit-level=high
+
+      - name: Verificar manejo seguro de sesión
+        run: |
+          if rg -n 'localStorage|sessionStorage|Authorization.*Bearer|siepric_token' src; then
+            echo "El frontend contiene almacenamiento de tokens no permitido"
+            exit 1
+          fi
+
+      - name: Compilar frontend
+        env:
+          VITE_API_URL: ""
+        run: npm run build
+
+      - name: Obtener credenciales temporales
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: ${{ vars.AWS_FRONTEND_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          role-session-name: siepric-frontend-${{ github.run_id }}
+
+      - name: Publicar archivos versionados
+        run: |
+          aws s3 sync dist "s3://${{ vars.FRONTEND_BUCKET }}" \
+            --delete \
+            --exclude "index.html" \
+            --cache-control "public,max-age=31536000,immutable"
+
+      - name: Publicar entrada de la aplicación
+        run: |
+          aws s3 cp dist/index.html \
+            "s3://${{ vars.FRONTEND_BUCKET }}/index.html" \
+            --content-type "text/html; charset=utf-8" \
+            --cache-control "no-cache,no-store,must-revalidate"
+
+      # CloudFront E1PJ7G5QC2UK2I: /assets/* se cachea (archivos inmutables con
+      # hash); index.html y /api/* pasan sin caché. La invalidación asegura que
+      # un cliente con index.html viejo no referencie assets ya eliminados.
+      - name: Invalidar CloudFront
+        if: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID != '' && vars.CLOUDFRONT_DISTRIBUTION_ID != 'disabled' }}
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id "${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}" \
+            --paths "/*" \
+            --query 'Invalidation.[Id,Status]' \
+            --output table
+
+      - name: Probar aplicación publicada
+        run: |
+          curl \
+            --fail \
+            --silent \
+            --show-error \
+            --retry 12 \
+            --retry-delay 10 \
+            --retry-all-errors \
+            "${{ vars.APPLICATION_URL }}/" \
+            > /dev/null
